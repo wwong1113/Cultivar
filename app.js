@@ -198,6 +198,7 @@ const C = {
     "Functions",
     "Advanced Functions",
     "Calculus & Vectors",
+    "Data Management",
     "Grade 9–10 Science",
     "Biology",
     "Chemistry",
@@ -205,6 +206,7 @@ const C = {
     "Business",
     "Economics",
     "English",
+    "Computer Science",
     "Other subjects",
   ],
   help: [
@@ -215,9 +217,20 @@ const C = {
         "Functions",
         "Advanced Functions",
         "Calculus & Vectors",
+        "Data Management",
       ],
     ],
     ["Sciences", ["Grade 9–10 Science", "Biology", "Chemistry", "Physics"]],
+    [
+      "English, Business & Tech",
+      [
+        "English",
+        "Computer Science",
+        "Business",
+        "Economics",
+        "Other high school subjects",
+      ],
+    ],
     [
       "Beyond the classroom",
       [
@@ -557,6 +570,8 @@ const mapBooking = (r) => ({
   status: r.status,
   paid: r.paid,
   amount: +r.amount,
+  refund: r.refund_status || "",
+  issue: r.payment_issue || "",
   created: Date.parse(r.created_at),
   tz: r.tz,
 });
@@ -1206,7 +1221,7 @@ document.addEventListener("click", (e) => {
 // Fill in LEGAL.address (Ontario's Consumer Protection Act expects a business address
 // to be shown before someone pays) and check the refund rules match what you do.
 const LEGAL = {
-  updated: "November 17, 2026",
+  updated: "November 29, 2026",
   address: "", // e.g. "123 Example St, Toronto, ON M5V 0A0". Shown on both pages once filled.
   refundDays: 24, // hours before a session that a paid booking can be cancelled for a full refund
 };
@@ -1323,7 +1338,7 @@ function terms() {
       ],
       [
         "Booking and prices",
-        "<ul><li>Each tutor’s hourly price is shown in Canadian dollars on their profile and again before you confirm a booking. It includes all fees we charge.</li><li>If sales tax applies to a session, it will be shown before you pay.</li><li>A booking reserves a time with your tutor. You pay by card through Stripe after booking, and you’ll get a confirmation by email.</li><li>Sessions take place online or in person, as chosen when booking.</li></ul>",
+        "<ul><li>Each tutor’s hourly price is shown in Canadian dollars on their profile and again before you confirm a booking. It includes all fees we charge.</li><li>If sales tax applies to a session, it will be shown before you pay.</li><li>A booking reserves a time with your tutor. You pay by card through Stripe after booking, and you’ll get a confirmation by email.</li><li>If a booking isn’t paid within 24 hours of booking, or by 6 hours before the session if that’s sooner, it’s cancelled and the time is released.</li><li>If you’re charged twice for the same booking, or charged for a booking that was already cancelled, the extra payment is refunded automatically.</li><li>Sessions take place online.</li></ul>",
       ],
       [
         "Cancellations and refunds",
@@ -1338,7 +1353,7 @@ function terms() {
       ],
       [
         "Conduct and safety",
-        "<ul><li>Treat each other with respect. Harassment, discrimination, or any inappropriate contact with a student is not allowed and will lead to the account being closed. Where the law requires, it will also be reported to the authorities.</li><li>Keep communication about sessions professional. Don’t ask for or share personal contact details beyond what a session needs.</li><li>For in-person sessions, we recommend meeting in a public place such as a library, or at home with a parent or guardian present.</li><li>Don’t use Cultivar+ to complete graded work for a student or to cheat. Tutors help students learn; they don’t do the work for them.</li></ul>",
+        "<ul><li>Treat each other with respect. Harassment, discrimination, or any inappropriate contact with a student is not allowed and will lead to the account being closed. Where the law requires, it will also be reported to the authorities.</li><li>Keep communication about sessions professional. Don’t ask for or share personal contact details beyond what a session needs.</li><li>All sessions are online. Tutors must not arrange to meet a student in person through Cultivar+.</li><li>Don’t use Cultivar+ to complete graded work for a student or to cheat. Tutors help students learn; they don’t do the work for them.</li></ul>",
       ],
       [
         "What we don’t promise",
@@ -2044,7 +2059,7 @@ async function setPaid(id, v, cb) {
 function s4() {
   const b = B().find((x) => x.id === st.ref);
   $("#bs").innerHTML =
-    `<div class="done-wrap"><div class="okc" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div><div class="burst" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div></div><h2>You're booked. Now pay to lock it in.</h2><p>Reference <b>${b.id}</b>. Pay securely by credit card. ${CFG.checkoutUrl ? "" : '<span class="badge">Demo mode: no real payment is taken</span>'}</p><div class="row" id="pb">${payBtns(b)}<button class="btn alt" id="lt">Pay later</button></div><div id="pc"></div>`;
+    `<div class="done-wrap"><div class="okc" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div><div class="burst" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div></div><h2>You're booked. Now pay to lock it in.</h2><p>Reference <b>${b.id}</b>. Pay securely by credit card. Unpaid bookings are released 24 hours after booking, or 6 hours before the session if that’s sooner. ${CFG.checkoutUrl ? "" : '<span class="badge">Demo mode: no real payment is taken</span>'}</p><div class="row" id="pb">${payBtns(b)}<button class="btn alt" id="lt">Pay later</button></div><div id="pc"></div>`;
   const re = () => {
     if (
       B().find((x) => x.id === b.id).paid === "paid" ||
@@ -2104,7 +2119,11 @@ async function paid() {
       if (error) throw new Error(await fnErr(error));
       msg = d?.paid
         ? "Payment confirmed. Thank you!"
-        : "We could not confirm your payment yet. If you were charged, contact Cultivar+.";
+        : d?.refunded
+          ? "This booking had already been paid or was cancelled, so this payment was refunded automatically. It usually appears within 5 to 10 business days."
+          : d?.flagged
+            ? "We received your payment and Cultivar+ is checking it. We'll be in touch if anything needs fixing."
+            : "We could not confirm your payment yet. If you were charged, contact Cultivar+.";
     } catch (e) {
       msg = "Thanks! Your payment is being confirmed.";
     }
@@ -2124,15 +2143,58 @@ async function paid() {
 // ===== DASHBOARDS =====
 let tab = "sessions";
 const cancel = async (id) => {
-  if (!confirm("Cancel this session?")) return;
-  const { error } = await sb.rpc("cancel_booking", { p_id: id });
-  if (error) {
-    alert(error.message);
-    return;
+  const b = B().find((x) => x.id === id),
+    m = me();
+  const late =
+    b && m.role === "student" && b.start - Date.now() < LEGAL.refundDays * 36e5;
+  const q =
+    b?.paid !== "paid"
+      ? "Cancel this session?"
+      : late
+        ? `Cancel this session? It starts in less than ${LEGAL.refundDays} hours, so it won't be refunded.`
+        : m.role === "student"
+          ? "Cancel this session? You'll get a full refund to your card."
+          : "Cancel this session? The student will get a full refund.";
+  if (!confirm(q)) return;
+  let msg = "Session cancelled.";
+  if (CFG.checkoutUrl) {
+    // The server cancels, closes any open checkout, and refunds when the Terms say so.
+    const { data: d, error } = await sb.functions.invoke("create-checkout", {
+      body: { action: "cancel", ref: id },
+    });
+    if (error) {
+      alert(await fnErr(error));
+      return;
+    }
+    if (d?.refund === "refunded")
+      msg =
+        "Session cancelled. The refund is on its way and usually appears within 5 to 10 business days.";
+    else if (d?.refund === "pending")
+      msg =
+        "Session cancelled. Your refund will be processed by Cultivar+ shortly.";
+  } else {
+    const { error } = await sb.rpc("cancel_booking", { p_id: id });
+    if (error) {
+      alert(error.message);
+      return;
+    }
   }
   await Promise.all([loadMine(), loadPublic()]);
+  if (m.role === "admin") alert(msg);
+  else sessionStorage.cvmsg = msg;
   go();
 };
+// Payment column text, including refunds.
+const payLabel = (b) =>
+  b.refund === "refunded"
+    ? '<span class="badge">Refunded</span>'
+    : b.refund === "pending" || b.refund === "failed"
+      ? '<span class="badge">Refund pending</span>'
+      : b.paid === "paid"
+        ? '<span class="badge ok">Paid</span>'
+        : b.paid === "review" && me()?.role === "student"
+          ? '<span class="badge">Awaiting confirmation</span>'
+          : "Unpaid";
 const when = (b, tz) =>
   fmt(b.start, tz, { dateStyle: "medium", timeStyle: "short" });
 function account() {
@@ -2151,7 +2213,7 @@ function account() {
     up = all.filter((b) => b.end > now && b.status === "confirmed"),
     past = all.filter((b) => !(b.end > now && b.status === "confirmed"));
   const row = (b) =>
-    `<tr><td>${when(b, tz)}</td><td>${m.role === "student" ? esc(b.tutorName) : `${esc(b.studentName)}<br><small>${gl(b.grade)} · ${esc(b.email)}</small>`}</td><td>${esc(b.subject)}${b.notes ? `<br><small>${esc(b.notes)}</small>` : ""}</td><td>${b.status !== "confirmed" ? b.status : b.paid === "paid" ? '<span class="badge ok">Paid</span>' : b.paid === "review" ? '<span class="badge">Awaiting confirmation</span>' : "Unpaid"}</td><td class="act">${b.status === "confirmed" && b.end > now ? `${m.role === "student" && b.paid === "unpaid" ? payBtns(b).replace('class="btn"', 'class="btn sm"') : ""}${b.start - now > 864e5 ? `<button class="btn alt sm" data-c="${b.id}">Cancel</button>` : ""}` : ""}</td></tr>`;
+    `<tr><td>${when(b, tz)}</td><td>${m.role === "student" ? esc(b.tutorName) : `${esc(b.studentName)}<br><small>${gl(b.grade)} · ${esc(b.email)}</small>`}</td><td>${esc(b.subject)}${b.notes ? `<br><small>${esc(b.notes)}</small>` : ""}</td><td>${b.status !== "confirmed" ? b.status + (b.refund === "refunded" || b.refund === "pending" || b.refund === "failed" ? `<br>${payLabel(b)}` : "") : payLabel(b)}</td><td class="act">${b.status === "confirmed" && b.end > now ? `${m.role === "student" && b.paid === "unpaid" ? payBtns(b).replace('class="btn"', 'class="btn sm"') : ""}${b.start - now > 864e5 ? `<button class="btn alt sm" data-c="${b.id}">Cancel</button>` : ""}` : ""}</td></tr>`;
   const tbl = (r, e) =>
     r.length
       ? `<div class="tbl"><table><tr><th>When (${esc(tz)})</th><th>${m.role === "student" ? "Tutor" : "Student"}</th><th>Subject</th><th>Payment</th><th></th></tr>${r.map(row).join("")}</table></div>`
@@ -2323,7 +2385,7 @@ function admin() {
     const paidT = bs
       .filter((b) => b.paid === "paid" && b.status === "confirmed")
       .reduce((x, b) => x + b.amount, 0);
-    el.innerHTML = `<p class="note">Home views ${an.page_home || 0} · Book clicks ${an.book_click || 0} · Bookings ${an.booking_done || 0} · Sign-ups ${(an.signup_student || 0) + (an.signup_tutor || 0)} · Paid total ${money(paidT)}</p><div class="row" style="margin-bottom:14px"><button class="btn alt sm" id="csv">Export CSV</button></div><div class="tbl">${bs.length ? `<table><tr><th>Ref</th><th>When (${esc(s.tz)})</th><th>Tutor</th><th>Student</th><th>Status</th><th>Payment</th><th></th></tr>${bs.map((b) => `<tr><td>${b.id}</td><td>${fmt(b.start, s.tz, { dateStyle: "medium", timeStyle: "short" })}</td><td>${esc(b.tutorName)}</td><td>${esc(b.studentName)}<br><small>${esc(b.email)}</small></td><td>${b.status}</td><td>${b.paid}</td><td class="act">${b.paid !== "paid" && b.status === "confirmed" ? `<button class="btn sm" data-p="${b.id}">Mark paid</button>` : ""}${b.status === "confirmed" ? `<button class="btn alt sm" data-c="${b.id}">Cancel</button>` : ""}</td></tr>`).join("")}</table>` : '<p style="padding:16px">No bookings yet.</p>'}</div>`;
+    el.innerHTML = `<p class="note">Home views ${an.page_home || 0} · Book clicks ${an.book_click || 0} · Bookings ${an.booking_done || 0} · Sign-ups ${(an.signup_student || 0) + (an.signup_tutor || 0)} · Paid total ${money(paidT)}</p><div class="row" style="margin-bottom:14px"><button class="btn alt sm" id="csv">Export CSV</button></div><div class="tbl">${bs.length ? `<table><tr><th>Ref</th><th>When (${esc(s.tz)})</th><th>Tutor</th><th>Student</th><th>Status</th><th>Payment</th><th></th></tr>${bs.map((b) => `<tr><td>${b.id}</td><td>${fmt(b.start, s.tz, { dateStyle: "medium", timeStyle: "short" })}</td><td>${esc(b.tutorName)}</td><td>${esc(b.studentName)}<br><small>${esc(b.email)}</small></td><td>${b.status}</td><td>${b.paid}${b.refund ? `<br><small>refund: ${esc(b.refund)}</small>` : ""}${b.issue ? `<br><small class="err">${esc(b.issue)}</small>` : ""}</td><td class="act">${b.paid !== "paid" && b.status === "confirmed" ? `<button class="btn sm" data-p="${b.id}">Mark paid</button>` : ""}${b.status === "confirmed" ? `<button class="btn alt sm" data-c="${b.id}">Cancel</button>` : ""}</td></tr>`).join("")}</table>` : '<p style="padding:16px">No bookings yet.</p>'}</div>`;
     document
       .querySelectorAll("[data-p]")
       .forEach((x) => (x.onclick = () => setPaid(x.dataset.p, "paid", admin)));

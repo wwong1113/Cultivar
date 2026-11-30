@@ -3,10 +3,13 @@
 //
 // Deploy WITHOUT JWT verification (Stripe doesn't send one; we verify Stripe's signature):
 //   supabase functions deploy stripe-webhook --no-verify-jwt
-// Secrets needed: STRIPE_WEBHOOK_SECRET (one whsec_ per endpoint, comma-separated for test + live)  (optional: CURRENCY=cad)
+// Secrets needed: STRIPE_WEBHOOK_SECRET (one whsec_ per endpoint, comma-separated for test + live),
+//   STRIPE_SECRET_KEY (to refund duplicate / unwanted payments)  (optional: CURRENCY=cad)
 // Stripe Dashboard -> Developers -> Webhooks -> add endpoint:
 //   https://<project-ref>.supabase.co/functions/v1/stripe-webhook
-//   events: checkout.session.completed, checkout.session.async_payment_succeeded
+//   events: checkout.session.completed, checkout.session.async_payment_succeeded,
+//           checkout.session.async_payment_failed, checkout.session.expired,
+//           charge.refunded, charge.dispute.created, charge.dispute.closed
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { SMTPClient } from "https://deno.land/x/denomailer@1.6.0/mod.ts";
 
@@ -281,7 +284,6 @@ const SECRETS = (Deno.env.get("STRIPE_WEBHOOK_SECRET") ?? "")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
-const CURRENCY = (Deno.env.get("CURRENCY") ?? "cad").toLowerCase();
 
 function safeEqual(a: string, b: string) {
   if (a.length !== b.length) return false;
@@ -326,10 +328,180 @@ async function validSignature(
   return false;
 }
 
+// ---- Stripe helpers + payment settlement (same code in create-checkout and stripe-webhook) ----
+const STRIPE_KEY = Deno.env.get("STRIPE_SECRET_KEY") ?? "";
+const CURRENCY = (Deno.env.get("CURRENCY") ?? "cad").toLowerCase();
+
+/** Call the Stripe API. `idem` = Idempotency-Key, so a retried request can't act twice. */
+async function stripe(
+  method: "GET" | "POST",
+  path: string,
+  params?: URLSearchParams,
+  idem?: string,
+): Promise<{ ok: boolean; data: any }> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${STRIPE_KEY}`,
+  };
+  if (params) headers["Content-Type"] = "application/x-www-form-urlencoded";
+  if (idem) headers["Idempotency-Key"] = idem;
+  const r = await fetch(`https://api.stripe.com/v1/${path}`, {
+    method,
+    headers,
+    body: params,
+  });
+  const data = await r.json().catch(() => ({}));
+  return { ok: r.ok, data };
+}
+
+/** Refund a payment in full. Safe to call twice for the same payment. */
+async function refundPayment(pi: string, why: string) {
+  const p = new URLSearchParams();
+  p.set("payment_intent", pi);
+  p.set("metadata[why]", why.slice(0, 500));
+  const r = await stripe("POST", "refunds", p, `refund-${pi}`);
+  if (r.ok) return { ok: true, cents: Number(r.data.amount) || 0 };
+  if (r.data?.error?.code === "charge_already_refunded")
+    return { ok: true, cents: 0 };
+  console.error("Stripe refund error", pi, JSON.stringify(r.data));
+  return { ok: false, cents: 0 };
+}
+
+const piOf = (s: any): string =>
+  typeof s?.payment_intent === "string"
+    ? s.payment_intent
+    : (s?.payment_intent?.id ?? "");
+
+type Settled =
+  | "paid" // this payment now pays the booking (send confirmation emails)
+  | "unpaid" // Stripe hasn't received the money yet
+  | "refunded" // payment wasn't wanted (duplicate, cancelled booking, wrong amount) and was refunded
+  | "flagged" // something needs an admin; see bookings.payment_issue
+  | "no_booking";
+
+/**
+ * Decide what a paid Checkout session means for its booking. Used by both the webhook and
+ * the return-from-Stripe check, so whichever runs first wins and the other sees the same result.
+ *  - normal payment        -> booking marked paid (only once, even if two payments race)
+ *  - booking cancelled     -> payment refunded
+ *  - booking already paid  -> second payment refunded (duplicate)
+ *  - wrong amount/currency -> payment refunded, booking stays unpaid
+ */
+async function settlePayment(admin: any, s: any, depth = 0): Promise<Settled> {
+  if (s?.payment_status !== "paid") return "unpaid";
+  const ref = String(s.client_reference_id ?? s.metadata?.ref ?? "");
+  const pi = piOf(s);
+  const { data: b, error } = await admin
+    .from("bookings")
+    .select("id, amount, paid, status, stripe_payment_intent, refund_status")
+    .eq("id", ref)
+    .maybeSingle();
+  if (error) throw error;
+  if (!b) {
+    console.error("Paid checkout for an unknown booking", ref, s.id, pi);
+    return "no_booking";
+  }
+  const cents = Math.round(Number(b.amount) * 100);
+  const issue = (msg: string, extra: Record<string, unknown> = {}) =>
+    admin
+      .from("bookings")
+      .update({
+        payment_issue: `${new Date().toISOString().slice(0, 10)}: ${msg}`,
+        ...extra,
+      })
+      .eq("id", b.id);
+
+  // The same payment arriving again (Stripe retry, page reload): already handled.
+  if (pi && b.stripe_payment_intent === pi) {
+    if (b.paid === "paid" && b.status === "confirmed") return "paid";
+    if (b.refund_status === "refunded") return "refunded";
+  }
+
+  // Refund this payment. `own` = it was the booking's only payment (so the booking shows as refunded).
+  const refundIt = async (why: string, own: boolean): Promise<Settled> => {
+    if (!pi) {
+      await issue(`${why} Refund checkout ${s.id} by hand in Stripe.`);
+      return "flagged";
+    }
+    const r = await refundPayment(pi, why);
+    const extra = own
+      ? {
+          stripe_payment_intent: pi,
+          refund_status: r.ok ? "refunded" : "failed",
+          refunded_cents: r.ok ? r.cents || s.amount_total : null,
+        }
+      : {};
+    await issue(
+      r.ok
+        ? `${why} Payment ${pi} was refunded automatically.`
+        : `${why} Automatic refund of ${pi} FAILED: refund it in Stripe.`,
+      extra,
+    );
+    return r.ok ? "refunded" : "flagged";
+  };
+
+  if (
+    s.amount_total !== cents ||
+    String(s.currency).toLowerCase() !== CURRENCY
+  )
+    return refundIt(
+      `Charged ${s.amount_total / 100} ${String(s.currency).toUpperCase()} but the booking costs ${cents / 100} ${CURRENCY.toUpperCase()}.`,
+      false,
+    );
+  if (b.status !== "confirmed")
+    return refundIt("Paid after the booking was cancelled.", true);
+  if (b.paid === "paid") {
+    if (b.stripe_payment_intent)
+      return refundIt(
+        `Duplicate payment: already paid by ${b.stripe_payment_intent}.`,
+        false,
+      );
+    // Paid some other way (marked paid by an admin, or paid before this check existed).
+    // Could be a genuine duplicate or a retry of the original payment, so a person decides.
+    await issue(
+      `Possible duplicate payment ${pi || s.id}: the booking was already marked paid. Check Stripe and refund if needed.`,
+    );
+    return "flagged";
+  }
+
+  // Mark paid only if nobody else did in the meantime (a second payment, or a cancel).
+  const { data: won, error: upErr } = await admin
+    .from("bookings")
+    .update({
+      paid: "paid",
+      stripe_payment_intent: pi || null,
+      stripe_session_id: s.id,
+    })
+    .eq("id", b.id)
+    .eq("status", "confirmed")
+    .neq("paid", "paid")
+    .select("id");
+  if (upErr) throw upErr;
+  if (won?.length) return "paid";
+  if (depth > 1) throw new Error(`Could not settle payment for ${b.id}`);
+  return settlePayment(admin, s, depth + 1); // the booking changed under us: look again
+}
+// ---- end Stripe helpers ----
+
+/** Find the booking a Stripe payment belongs to. */
+async function bookingByPayment(admin: any, pi: string) {
+  if (!pi) return null;
+  const { data } = await admin
+    .from("bookings")
+    .select("id")
+    .eq("stripe_payment_intent", pi)
+    .maybeSingle();
+  return data;
+}
+const day = () => new Date().toISOString().slice(0, 10);
+const ok = () =>
+  new Response(JSON.stringify({ received: true }), {
+    headers: { "Content-Type": "application/json" },
+  });
+
 Deno.serve(async (req) => {
   if (req.method !== "POST")
     return new Response("Method not allowed", { status: 405 });
-  if (!SECRETS.length)
+  if (!SECRETS.length || !STRIPE_KEY)
     return new Response("Webhook not configured", { status: 500 });
 
   const payload = await req.text();
@@ -352,54 +524,88 @@ Deno.serve(async (req) => {
   } catch {
     return new Response("Bad JSON", { status: 400 });
   }
+  const o = event.data?.object ?? {};
+  const admin = adminClient();
 
-  if (
-    event.type === "checkout.session.completed" ||
-    event.type === "checkout.session.async_payment_succeeded"
-  ) {
-    const s = event.data?.object ?? {};
-    if (s.payment_status === "paid") {
-      const admin = adminClient();
-      const ref = String(s.client_reference_id ?? s.metadata?.ref ?? "");
-      const { data: b } = await admin
-        .from("bookings")
-        .select("id, amount, paid")
-        .eq("id", ref)
-        .maybeSingle();
-      if (b) {
-        const valid =
-          s.amount_total === Math.round(Number(b.amount) * 100) &&
-          String(s.currency).toLowerCase() === CURRENCY;
-        if (!valid) {
-          if (b.paid !== "paid")
-            console.error(
-              "Amount/currency mismatch for",
-              ref,
-              s.amount_total,
-              s.currency,
-            );
-        } else {
-          if (b.paid !== "paid") {
-            const { error } = await admin
-              .from("bookings")
-              .update({ paid: "paid" })
-              .eq("id", b.id);
-            if (error) {
-              console.error(error);
-              return new Response("DB error", { status: 500 });
-            } // Stripe will retry
-          }
+  // Any error below returns 500, so Stripe retries the event later. Every step is safe to
+  // repeat: refunds use idempotency keys and a booking is only marked paid once.
+  try {
+    switch (event.type) {
+      // Money received (cards right away; bank debits later via async_payment_succeeded).
+      case "checkout.session.completed":
+      case "checkout.session.async_payment_succeeded": {
+        const state = await settlePayment(admin, o);
+        if (state === "paid") {
+          const ref = String(o.client_reference_id ?? o.metadata?.ref ?? "");
           // send the tutor/student emails (once). If sending fails, ask Stripe to retry later.
-          const emailed = await notifyBooking(admin, b.id).catch((e) => {
+          const emailed = await notifyBooking(admin, ref).catch((e) => {
             console.error("notify error", e);
             return false;
           });
           if (!emailed) return new Response("Email error", { status: 500 });
         }
+        break;
+      }
+
+      // A delayed payment (bank debit) bounced. The booking stays unpaid; tell the admin.
+      case "checkout.session.async_payment_failed": {
+        const ref = String(o.client_reference_id ?? o.metadata?.ref ?? "");
+        if (ref)
+          await admin
+            .from("bookings")
+            .update({ payment_issue: `${day()}: Payment failed (${o.id}). The booking is still unpaid.` })
+            .eq("id", ref);
+        break;
+      }
+
+      // Checkout abandoned: let the unpaid-hold timer release the slot without waiting.
+      case "checkout.session.expired": {
+        await admin
+          .from("bookings")
+          .update({ checkout_started_at: null })
+          .eq("stripe_session_id", o.id);
+        break;
+      }
+
+      // Refund made anywhere (here, or by hand in the Stripe Dashboard): show it on the booking.
+      case "charge.refunded": {
+        const b = await bookingByPayment(admin, piOf(o));
+        if (b)
+          await admin
+            .from("bookings")
+            .update({
+              refund_status: "refunded",
+              refunded_cents: Number(o.amount_refunded) || null,
+            })
+            .eq("id", b.id);
+        break;
+      }
+
+      // Chargebacks: the admin has to respond in Stripe before the deadline.
+      case "charge.dispute.created":
+      case "charge.dispute.closed": {
+        const b = await bookingByPayment(admin, piOf(o));
+        if (!b) {
+          console.error("Dispute for an unknown payment", o.id, piOf(o));
+          break;
+        }
+        const due = o.evidence_details?.due_by
+          ? new Date(o.evidence_details.due_by * 1000).toISOString().slice(0, 10)
+          : "see Stripe";
+        const msg =
+          event.type === "charge.dispute.created"
+            ? `CHARGEBACK opened (${o.reason}). Respond in Stripe -> Disputes by ${due}.`
+            : `Chargeback closed: ${o.status}.`;
+        await admin
+          .from("bookings")
+          .update({ payment_issue: `${day()}: ${msg}` })
+          .eq("id", b.id);
+        break;
       }
     }
+  } catch (e) {
+    console.error(`Error handling ${event.type} ${event.id}`, e);
+    return new Response("Error", { status: 500 });
   }
-  return new Response(JSON.stringify({ received: true }), {
-    headers: { "Content-Type": "application/json" },
-  });
+  return ok();
 });
