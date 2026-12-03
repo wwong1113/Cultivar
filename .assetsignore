@@ -1,0 +1,12 @@
+# Files Cloudflare should NOT serve publicly.
+# The website only needs index.html, app.js, styles.css and assets/.
+supabase/
+README.md
+deno.json
+deno.lock
+.vscode/
+.claude/
+node_modules/
+.gitignore
+.assetsignore
+.DS_Store

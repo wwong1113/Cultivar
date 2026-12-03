@@ -102,7 +102,7 @@ const escHtml = (v: unknown) =>
 // (so it is reachable at this address), or set the LOGO_URL secret to point somewhere else.
 const LOGO_URL =
   Deno.env.get("LOGO_URL") ??
-  "https://cultivar-website.vercel.app/assets/email-logo.png";
+  "https://cultivarplus.cultivarplus.workers.dev/assets/email-logo.png";
 // Wraps the email lines in simple, email-safe HTML and puts the logo at the bottom.
 const emailHtml = (paragraphs: string[]) =>
   `<div style="font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;line-height:1.5;color:#111111;max-width:560px">` +
